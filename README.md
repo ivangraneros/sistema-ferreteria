@@ -45,3 +45,7 @@ pip install -r requirements.txt
 
 -Ejecuta la aplicación:
 python main.py
+
+
+¿Te interesa una solución similar? Si diriges un negocio y necesitas una app de escritorio para manejar productos, clientes o caja diaria.
+📬 Contáctame por correo a ivangranerosdev@gmail.com.
