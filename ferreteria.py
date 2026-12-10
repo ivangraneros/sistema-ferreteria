@@ -1,10 +1,59 @@
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox, simpledialog, filedialog
 from database import DB
 from clientes import VentanaClientes
 from reportes import VentanaReporteCaja
 import datetime
 import os
+from pathlib import Path
+from fpdf import FPDF
+import csv
+
+
+def _parsear_numero_local(valor_str):
+  limpio = str(valor_str or "").strip().replace("$", "").replace(" ", "")
+  
+  if "," in limpio and "." in limpio:
+    limpio = limpio.replace(".", "").replace(",", ".")
+  elif "," in limpio:
+    limpio = limpio.replace(",", ".")
+  return float(limpio)
+
+
+def _cargar_filas_csv(ruta_archivo):
+  with open(ruta_archivo, mode="r", encoding="utf-8-sig", newline="") as f:
+    muestra = f.read(2048)
+    f.seek(0)
+    delimitador = ";" if muestra.count(";") > muestra.count(",") else ","
+    lector = csv.reader(f, delimiter=delimitador, quoting=csv.QUOTE_NONE)
+
+    filas = []
+    for idx, fila in enumerate(lector):
+      celdas = [c.strip() for c in fila]
+      if not celdas or not any(celdas):
+        continue
+
+     
+      if idx == 0 and celdas[0].lower() in ("codigo", "código", "nombre"):
+        continue
+
+      if len(celdas) < 3:
+        continue
+
+      codigo = celdas[0]
+      nombre = celdas[1]
+      precio = _parsear_numero_local(celdas[2])
+      stock = (
+          _parsear_numero_local(celdas[3])
+          if len(celdas) >= 4 and celdas[3]
+          else None
+      )
+      filas.append((codigo, nombre, precio, stock))
+
+    return filas
+
+
+
 
 class DialogoProducto(tk.Toplevel):
     def __init__(self, master, titulo="Nuevo Producto", datos=None):
@@ -76,7 +125,6 @@ REMITOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remitos"
 
 
 
-
 # --- Principal ---
 
 class AppFerreteria(tk.Tk):
@@ -89,13 +137,13 @@ class AppFerreteria(tk.Tk):
         self.minsize(950, 550)
 
         self.db = DB()
-        self.remito_items = []  # Lista temporal de productos para el remito actual
+        self.remito_items = []  
 
         self._construir_layout()
         self._cargar_productos()
 
     def _construir_layout(self):
-        # Contenedor principal dividido en dos paneles (Izquierda: Productos, Derecha: Remito)
+        # Contenedor principal dividido en dos paneles
         contenedor = ttk.PanedWindow(self, orient="horizontal")
         contenedor.pack(fill="both", expand=True, padx=8, pady=8)
 
@@ -106,6 +154,7 @@ class AppFerreteria(tk.Tk):
 
         self._construir_panel_productos(self.frame_productos)
         self._construir_panel_remito(self.frame_remito)
+
 
     # -------------------- PANEL PRODUCTOS (IZQUIERDA) --------------------
     def _construir_panel_productos(self, frame):
@@ -149,6 +198,10 @@ class AppFerreteria(tk.Tk):
         
         ttk.Button(botones, text="📊 Reporte de Caja", command=self._abrir_reporte_caja).pack(side="left", padx=6)
 
+        ttk.Button(botones, text="Aumentar Precios (%)", command=self._aumentar_precios_porcentaje).pack(side="left", padx=6)
+
+        ttk.Button(botones, text="Subir Lista de Precios", command=self._subir_lista_precios).pack(side="left", padx=6)
+
     def _cargar_productos(self):
         for row in self.tree_productos.get_children():
             self.tree_productos.delete(row)
@@ -159,6 +212,7 @@ class AppFerreteria(tk.Tk):
         for prod in productos:
             pid, codigo, nombre, precio, stock = prod
             self.tree_productos.insert("", "end", iid=str(pid), values=(codigo, nombre, f"{precio:,.2f}", stock))
+
 
     # -------------------- PANEL REMITO (DERECHA) --------------------
     def _construir_panel_remito(self, frame):
@@ -186,7 +240,7 @@ class AppFerreteria(tk.Tk):
         self.lbl_numero.grid(row=2, column=1, sticky="w", padx=4, pady=3)
 
         # Tabla del remito actual
-        columnas = ("nombre", "cantidad", "precio", "subtotal")
+        columnas = ("nombre", "cantidad", "precio", "subtotal","descuento")
         self.tree_remito = ttk.Treeview(frame, columns=columnas, show="headings", selectmode="browse", height=10)
         
         encabezados_remito = {
@@ -194,6 +248,7 @@ class AppFerreteria(tk.Tk):
             "cantidad": ("Cant.", 50),
             "precio": ("P. Unit.", 75),
             "subtotal": ("Subtotal", 85),
+            "descuento": ("Desc.", 50)
         }
         for col, (texto, ancho) in encabezados_remito.items():
             self.tree_remito.heading(col, text=texto)
@@ -233,7 +288,7 @@ class AppFerreteria(tk.Tk):
             return
         pid = int(sel[0])
         
-        # Buscar info fresca del producto en DB
+        
         cursor = self.db.conn.cursor()
         cursor.execute("SELECT nombre, precio, stock FROM productos WHERE id = ?", (pid,))
         prod = cursor.fetchone()
@@ -241,8 +296,9 @@ class AppFerreteria(tk.Tk):
             return
         nombre, precio, stock = prod
 
-        # Pedir cantidad mediante un diálogo simple
+        
         cantidad = simpledialog.askinteger("Cantidad", f"Cantidad para '{nombre}':", minvalue=1, initialvalue=1, parent=self)
+
         if not cantidad:
             return
 
@@ -250,12 +306,33 @@ class AppFerreteria(tk.Tk):
             if not messagebox.askyesno("Stock insuficiente", f"Stock disponible: {stock}. ¿Deseas agregarlo de todas formas?"):
                 return
 
-        # Agregar a la lista temporal del remito
+        desc_str = simpledialog.askstring(
+            "Descuento (%)",
+            f"Descuento para '{nombre}' (0-100):",
+            initialvalue="0",
+            parent=self
+        )
+        if desc_str is None:
+            return
+        try:
+            desc_pct = float(desc_str.strip().replace(",", "."))
+            if not (0.0 <= desc_pct <= 100.0):
+                raise ValueError("El descuento debe estar entre 0 y 100.")
+        except ValueError as e:
+            messagebox.showerror("Error", f"Descuento inválido: {e}")
+            return
+
+        precio_num = float(precio)
+        subtotal = round(cantidad * precio_num * (1.0 - desc_pct / 100.0), 2)
+
+        
         self.remito_items.append({
             "producto_id": pid,
             "nombre": nombre,
             "cantidad": cantidad,
-            "precio": precio
+            "precio": precio,
+            "subtotal": subtotal,
+            "desc_pct": desc_pct
         })
         self._refrescar_remito_ui()
 
@@ -265,11 +342,21 @@ class AppFerreteria(tk.Tk):
 
         total = 0.0
         for i, it in enumerate(self.remito_items):
-            subtotal = it["cantidad"] * it["precio"]
+            desc_pct = float(it.get("desc_pct", 0.0))
+            subtotal = it.get("subtotal")
+            if subtotal is None:
+                subtotal = round(it["cantidad"] * float(it["precio"]) * (1.0 - desc_pct / 100.0), 2)
+                it["subtotal"] = subtotal
             total += subtotal
+            desc_fmt = f"{desc_pct:g}%" if desc_pct > 0 else "0%"
             self.tree_remito.insert(
-                "", "end", iid=str(i),
-                values=(it["nombre"], it["cantidad"], f"{it['precio']:,.2f}", f"{subtotal:,.2f}")
+                "", 
+                "end", 
+                iid=str(i),
+                values=(it["nombre"], 
+                    it["cantidad"], 
+                    f"{float(it['precio']):,.2f}", f"{subtotal:,.2f}", 
+                    desc_fmt)
             )
         self.lbl_total.config(text=f"Total: $ {total:,.2f}")
 
@@ -288,11 +375,23 @@ class AppFerreteria(tk.Tk):
         self.lbl_numero.config(text=str(self.db.proximo_numero_remito()))
         self._refrescar_remito_ui()
 
-    def _generar_remito(self):
-        if not self.remito_items:
-            messagebox.showwarning("Aviso", "El remito está vacío. Agregá al menos un producto.")
-            return
 
+
+    def _generar_remito(self):
+
+        if getattr(self, "_generando_remito", False):
+            return
+        self._generando_remito = True
+
+        try:
+            if not self.remito_items:
+                messagebox.showwarning("Aviso", "El remito está vacío. Agregá al menos un producto.")
+                return
+
+        finally:
+            self._generando_remito = False
+
+            
         seleccion_cli = self.combo_cliente.get()
         if not seleccion_cli:
             messagebox.showwarning("Aviso", "Seleccioná un cliente para el remito.")
@@ -305,34 +404,46 @@ class AppFerreteria(tk.Tk):
 
         total_remito = sum(it["cantidad"] * it["precio"] for it in self.remito_items)
 
-        # Guardar en base de datos y descontar stock
+        
         self.db.guardar_remito(numero, cliente_id, fecha, self.remito_items, total_remito)
-
-        # Exportar a archivo TXT en carpeta 'remitos/'
+       
         ruta_txt = self._exportar_remito_txt(numero, nombre_cliente_str, fecha, self.remito_items)
 
-        # Recargar productos para reflejar el stock actualizado en pantalla
         self._cargar_productos()
 
-        # Preguntar si desea imprimir automáticamente
-        imprimir = messagebox.askyesno(
-            "Remito Generado", 
-            f"Remito N° {numero} generado correctamente.\n\n¿Querés mandarlo a imprimir ahora?",
-            parent=self
+
+        ruta_pdf = filedialog.asksaveasfilename(
+            parent=self,
+            title="Guardar remito en PDF",
+            defaultextension=".pdf",
+            initialfile=f"remito_{numero:06d}.pdf",
+            filetypes=[("Archivo PDF", "*.pdf")],
         )
 
-        if imprimir:
-            try:
-                # Esto le ordena a Windows que mande el archivo directamente a la impresora predeterminada
-                os.startfile(ruta_txt, "print")
-            except Exception as e:
-                messagebox.showerror("Error de impresión", f"No se pudo enviar a imprimir automáticamente:\n{e}")
+        if ruta_pdf:
+            self._exportar_remito_pdf(
+                numero, nombre_cliente_str, fecha, self.remito_items, ruta_pdf
+            )
 
-        messagebox.showinfo("Éxito", f"Remito N° {numero} generado correctamente.\n\nGuardado en:\n{ruta_txt}")
-        
+
+        messagebox.showinfo(
+            "Éxito",
+            f"TXT guardado en:\n{ruta_txt}"
+            + (f"\nPDF guardado en:\n{ruta_pdf}" if ruta_pdf else ""),
+            parent=self,
+        )
         self._limpiar_remito()
 
-    def _exportar_remito_txt(self, numero, cliente, fecha, items):
+        
+
+    def _fmt_miles(self, valor, decimales=2):
+            if decimales == 0:
+                return f"{int(round(valor)):,}".replace(",", ".")
+            
+            texto = f"{valor:,.{decimales}f}"
+            return texto.replace(",", "X").replace(".", ",").replace("X", ".")
+
+    def _exportar_remito_txt(self, numero, cliente, fecha, items, min_filas=15):
         os.makedirs(REMITOS_DIR, exist_ok=True)
         ruta = os.path.join(REMITOS_DIR, f"remito_{numero}.txt")
         total = sum(it["cantidad"] * it["precio"] for it in items)
@@ -347,13 +458,76 @@ class AppFerreteria(tk.Tk):
             f.write("-" * 42 + "\n")
             f.write(f"{'Producto':<18}{'Cant':>6}{'P.Unit':>9}{'Subt':>9}\n")
             f.write("-" * 42 + "\n")
-            for it in items:
+            
+            total_filas = max(len(items), min_filas)
+            for i in range(total_filas):
+                if i < len(items):
+                    it = items[i]
+                    subt = it["cantidad"] * it["precio"]
+                    cant_str = self._fmt_miles(it["cantidad"], 0)
+                    punit_str = self._fmt_miles(it["precio"], 2)
+                    subt_str = self._fmt_miles(subt, 2)
+
+                    f.write(
+                        f"{it['nombre'][:18]:<18}{cant_str:>6}{punit_str:>11}{subt_str:>11}\n"
+                    )
+                else:
+                    f.write(f"{'':<18}{'':>6}{'':>11}{'':>11}\n")
+                    f.write("-" * 42 + "\n")
+                    f.write(f"{'TOTAL:':<33} ${total:>8.2f}\n")
+                    f.write("=" * 42 + "\n")
+            return ruta
+
+
+    def _exportar_remito_pdf(self, numero, cliente, fecha, items, ruta_pdf, min_filas=15):
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 14)
+        pdf.cell(0, 10, "FERRETERÍA - REMITO X", ln=True, align="C")
+
+        pdf.set_font("Helvetica", "", 11)
+        pdf.cell(0, 7, f"Remito N°: {numero:06d}", ln=True)
+        pdf.cell(0, 7, f"Fecha: {fecha}", ln=True)
+        pdf.cell(0, 7, f"Cliente: {cliente}", ln=True)
+        pdf.ln(4)
+
+        # Encabezados de tabla
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(85, 8, "Producto", border=1)
+        pdf.cell(25, 8, "Cant.", border=1, align="R")
+        pdf.cell(35, 8, "P. Unit.", border=1, align="R")
+        pdf.cell(40, 8, "Subtotal", border=1, align="R", ln=True)
+        pdf.cell(35, 8, "Desc.", border=1, align="R", ln=True)
+
+        pdf.set_font("Helvetica", "", 10)
+        total = sum(it["cantidad"] * it["precio"] for it in items)
+        total_filas = max(len(items), min_filas)
+
+        for i in range(total_filas):
+            if i < len(items):
+                it = items[i]
                 subt = it["cantidad"] * it["precio"]
-                f.write(f"{it['nombre'][:18]:<18}{it['cantidad']:>6}{it['precio']:>9.2f}{subt:>9.2f}\n")
-            f.write("-" * 42 + "\n")
-            f.write(f"{'TOTAL:':<33} ${total:>8.2f}\n")
-            f.write("=" * 42 + "\n")
-        return ruta
+                pdf.cell(85, 8, str(it["nombre"])[:38], border=1)
+                pdf.cell(25, 8, self._fmt_miles(it["cantidad"], 0), border=1, align="R")
+                pdf.cell(35, 8, f"${self._fmt_miles(it['precio'], 2)}", border=1, align="R")
+                desc_pct = it.get("desc_pct", 0.0)
+                desc_fmt = f"{desc_pct:g}%" if desc_pct > 0 else "0%"
+                pdf.cell(35, 8, desc_fmt, border=1, align="R")
+                pdf.cell(40, 8, f"${self._fmt_miles(subt, 2)}", border=1, align="R", ln=True)
+            else:
+
+                pdf.cell(85, 8, "", border=1)
+                pdf.cell(25, 8, "", border=1, align="R")
+                pdf.cell(35, 8, "", border=1, align="R")
+                pdf.cell(40, 8, "", border=1, align="R", ln=True)
+
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(0, 10, f"TOTAL: ${self._fmt_miles(total, 2)}", ln=True, align="R")
+
+        pdf.output(str(ruta_pdf))
+
+    
 
     def _abrir_editar_producto(self):
         selected_item = self.tree_productos.selection()
@@ -414,13 +588,13 @@ class AppFerreteria(tk.Tk):
 
     def _abrir_nuevo_producto(self):
         dialogo = DialogoProducto(self)
-        self.wait_window(dialogo)  # Espera a que la ventana se cierre
+        self.wait_window(dialogo)
 
         if dialogo.resultado:
             codigo, nombre, precio, stock = dialogo.resultado
             try:
                 self.db.agregar_producto(codigo, nombre, precio, stock)
-                self._cargar_productos()  # Recarga la tabla para ver el nuevo producto
+                self._cargar_productos() 
                 messagebox.showinfo("Éxito", "Producto agregado correctamente.")
             except Exception as e:
                 messagebox.showerror("Error", f"No se pudo guardar el producto:\n{e}")
@@ -429,3 +603,102 @@ class AppFerreteria(tk.Tk):
 
     def _abrir_reporte_caja(self):
         VentanaReporteCaja(self, self.db)
+
+
+    def _aumentar_precios_porcentaje(self):
+        valor_str = simpledialog.askstring(
+            "Aumento General de Precios",
+            (
+                "Ingrese el porcentaje de aumento (ej. 15 para +15% o -10 para -10%):"
+            ),
+            parent=self,
+        )
+        if not valor_str:
+            return
+
+        try:
+            porcentaje = float(valor_str.strip().replace(",", "."))
+            if porcentaje <  -100.0:
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror(
+                "Error",
+                "Ingresá un número válido (ej. 15 o -10).",
+                parent=self,
+            )
+            return
+
+        confirmar = messagebox.askyesno(
+            "Confirmar actualización",
+            (
+                f"¿Aplicar un {porcentaje:g}% a TODOS los precios de la lista de"
+                " productos?"
+            ),
+            parent=self,
+        )
+        if not confirmar:
+            return
+
+        try:
+            afectados = self.db.aumentar_precio_porcentaje(porcentaje)
+            self._cargar_productos()  
+            messagebox.showinfo(
+                "Precios actualizados",
+                f"Se actualizaron {afectados} productos un {porcentaje:g}%.",
+                parent=self,
+            )
+        except Exception as e:
+            messagebox.showerror(
+                "Error", f"No se pudieron actualizar los precios:\n{e}", parent=self
+            )
+
+
+    def _subir_lista_precios(self):
+      ruta = filedialog.askopenfilename(
+          title="Seleccionar lista de precios",
+          filetypes=[
+              ("Archivos CSV", "*.csv"),
+              ("Todos los archivos", "*.*"),
+          ],
+          parent=self,
+      )
+      if not ruta:
+        return
+
+      try:
+        filas = _cargar_filas_csv(ruta)
+        if not filas:
+          messagebox.showwarning(
+              "Archivo vacío",
+              "No se encontraron filas válidas de productos en el archivo.",
+              parent=self,
+          )
+          return
+
+        if not messagebox.askyesno(
+            "Confirmar carga de precios",
+            (
+                f"Se procesarán {len(filas)} productos desde el archivo.\n"
+                "¿Deseás continuar?"
+            ),
+            parent=self,
+        ):
+          return
+
+        actualizados, insertados = self.db.importar_lista_precios(filas)
+        self._cargar_productos()
+        messagebox.showinfo(
+            "Lista actualizada",
+            (
+                "Importación finalizada:\n"
+                f"• Productos actualizados: {actualizados}\n"
+                f"• Productos nuevos agregados: {insertados}"
+            ),
+            parent=self,
+        )
+      except Exception as e:
+        messagebox.showerror(
+            "Error al subir lista",
+            f"No se pudo procesar el archivo:\n{e}",
+            parent=self,
+        )

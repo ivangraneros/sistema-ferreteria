@@ -1,7 +1,15 @@
 import sqlite3
 import os
+from pathlib import Path
+import sys
+import traceback
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+if getattr(sys, "frozen", False):
+  BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+  BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 DB_PATH = os.path.join(BASE_DIR, "ferreteria.db")
 
 class DB:
@@ -206,37 +214,70 @@ class DB:
         self.conn.commit()
 
 
-    def obtener_reporte_caja(self, fecha_desde=None, fecha_hasta=None):
-        """
-        Retorna un resumen financiero entre fechas
-        """
-        cursor = self.conn.cursor()
-        
 
-        cursor.execute("""
-            SELECT r.numero, r.fecha, c.nombre as cliente, 
-                   (SELECT SUM(ri.cantidad * ri.precio_unit) FROM remito_items ri WHERE ri.remito_id = r.id) as total_remito
-            FROM remitos r
-            JOIN clientes c ON r.cliente_id = c.id
-            ORDER BY r.id DESC
-        """)
+    @staticmethod
+    def _sql_fecha_ddmmyyyy_a_iso(col="r.fecha"):
+        
+        return (
+            f"substr(trim({col}), 7, 4) || '-' || substr(trim({col}), 4, 2) ||"
+            f" '-' || substr(trim({col}), 1, 2)"
+        )
+
+    def obtener_reporte_caja(self, fecha_desde=None, fecha_hasta=None):
+        """Retorna un resumen financiero entre fechas"""
+        cursor = self.conn.cursor()
+
+        expr_fecha = self._sql_fecha_ddmmyyyy_a_iso("r.fecha")
+        condiciones = []
+        params = []
+
+        if fecha_desde:
+            condiciones.append(f"{expr_fecha} >= ?")
+            params.append(fecha_desde)
+
+        if fecha_hasta:
+            condiciones.append(f"{expr_fecha} <= ?")
+            params.append(fecha_hasta)
+
+        where_clause = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
+
+        # 1. Remitos emitidos en el rango
+        sql_remitos = f"""
+                SELECT r.numero, r.fecha, c.nombre as cliente,
+                    (SELECT SUM(ri.cantidad * ri.precio_unit)
+                        FROM remito_items ri
+                        WHERE ri.remito_id = r.id) as total_remito
+                FROM remitos r
+                JOIN clientes c ON r.cliente_id = c.id
+                {where_clause}
+                ORDER BY r.id DESC
+            """
+        cursor.execute(sql_remitos, params)
         remitos_detalle = cursor.fetchall()
 
-        # 2. Total general de remitos
+        # 2. Total general de remitos filtrados
         total_remitos_monto = sum(r[3] for r in remitos_detalle if r[3])
 
-
-        cursor.execute("SELECT nombre, telefono, saldo_deudor FROM clientes WHERE saldo_deudor > 0")
+        # 3. Deudores (saldo actual general)
+        cursor.execute(
+            "SELECT nombre, telefono, saldo_deudor FROM clientes WHERE saldo_deudor"
+            " > 0"
+        )
         clientes_con_deuda = cursor.fetchall()
         total_deuda_actual = sum(c[2] for c in clientes_con_deuda)
 
-
-        cursor.execute("""
-            SELECT nombre, SUM(cantidad) as total_vendido, SUM(cantidad * precio_unit) as recaudado
-            FROM remito_items
-            GROUP BY nombre
-            ORDER BY total_vendido DESC
-        """)
+        # 4. Cantidad vendida y recaudado por producto en el rango
+        sql_productos = f"""
+                SELECT ri.nombre,
+                    SUM(ri.cantidad) as total_vendido,
+                    SUM(ri.cantidad * ri.precio_unit) as recaudado
+                FROM remito_items ri
+                JOIN remitos r ON ri.remito_id = r.id
+                {where_clause}
+                GROUP BY ri.nombre
+                ORDER BY total_vendido DESC
+            """
+        cursor.execute(sql_productos, params)
         productos_vendidos = cursor.fetchall()
 
         return {
@@ -244,9 +285,121 @@ class DB:
             "total_remitos": total_remitos_monto or 0.0,
             "clientes_con_deuda": clientes_con_deuda,
             "total_deuda": total_deuda_actual or 0.0,
-            "productos_vendidos": productos_vendidos
+            "productos_vendidos": productos_vendidos,
         }
 
+    def aumentar_precio_porcentaje(self, porcentaje):
+
+        pct = float(porcentaje)
+        if pct < -100.0:
+            raise ValueError("El porcentaje no puede ser menor a -100%")
+        
+        factor = 1.0 + (pct / 100.0)
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            UPDATE productos
+            SET precio = ROUND(precio * ?, 2)
+            """,
+            (factor,),
+        )
+        self.conn.commit()
+        return cursor.rowcount  
+
+
+    def calcular_subtotal_item(self, cantidad, precio_unitario, desc_pct=0.0):
+        desc = max(0.0, min(100.0, float(desc_pct or 0.0)))
+        bruto = float(cantidad) * float(precio_unitario)
+        return round(bruto * (1.0 - desc / 100.0), 2)
+
+
+    def importar_lista_precios(self, filas):
+      """
+        filas: lista de tuplas (codigo, nombre, precio, stock_opcional)
+        Retorna (actualizados, insertados)
+        """
+      cursor = self.conn.cursor()
+      actualizados = 0
+      insertados = 0
+
+      for fila in filas:
+        if len(fila) >= 4:
+          codigo = str(fila[0] or "").strip()
+          nombre = str(fila[1] or "").strip()
+          precio = fila[2]
+          stock = fila[3]
+        elif len(fila) == 3:
+          codigo = ""
+          nombre = str(fila[0] or "").strip()
+          precio = fila[1]
+          stock = fila[2]
+        else:
+          continue
+
+        if not nombre:
+          continue
+
+        precio = max(0.0, round(float(precio), 2))
+        stock = (
+            int(float(stock))
+            if stock not in (None, "")
+            else None
+        )
+
+
+        existente = None
+        if codigo:
+          cursor.execute(
+              "SELECT id, codigo, stock FROM productos WHERE TRIM(codigo) = ?",
+              (codigo,),
+          )
+          existente = cursor.fetchone()
+
+        if not existente:
+          cursor.execute(
+              """
+                SELECT id, codigo, stock FROM productos
+                WHERE LOWER(TRIM(nombre)) = LOWER(?)
+                """,
+              (nombre,),
+          )
+          existente = cursor.fetchone()
+
+        if existente:
+          prod_id, codigo_actual, stock_actual = existente
+          codigo_final = codigo or (str(codigo_actual).strip() if codigo_actual else "")
+          if stock is not None:
+            cursor.execute(
+                """
+                    UPDATE productos
+                    SET codigo = ?, nombre = ?, precio = ?, stock = ?
+                    WHERE id = ?
+                    """,
+                (codigo_final or None, nombre, precio, stock, prod_id),
+            )
+          else:
+            cursor.execute(
+                """
+                    UPDATE productos
+                    SET codigo = ?, nombre = ?, precio = ?
+                    WHERE id = ?
+                    """,
+                (codigo_final or None, nombre, precio, prod_id),
+            )
+          actualizados += 1
+        else:
+          stock_nuevo = stock if stock is not None else 0
+          cursor.execute(
+              """
+                INSERT INTO productos (codigo, nombre, precio, stock)
+                VALUES (?, ?, ?, ?)
+                """,
+              (codigo or None, nombre, precio, stock_nuevo),
+          )
+          insertados += 1
+
+      self.conn.commit()
+      return actualizados, insertados
 
 if __name__ == "__main__":
     db = DB()

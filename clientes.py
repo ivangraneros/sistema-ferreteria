@@ -91,6 +91,18 @@ class VentanaClientes(tk.Toplevel):
         self._cargar_clientes()
 
 
+    def pago_clientes(self):
+        sel = self.tree_clientes.selection()
+        if not sel:
+            messagebox.showwarning("Atención", "Seleccioná un cliente de la lista para registrar un pago.", parent=self)
+            return
+        
+        cliente_id = int(sel[0])
+        VentanaDetalleCliente(self, self.db, cliente_id)
+        
+        self._cargar_clientes()
+
+
 
 
 
