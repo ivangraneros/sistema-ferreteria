@@ -38,8 +38,7 @@ Ventana para crear nuevos clientes, ver su historial de compras y cuenta corrien
 Para ejecutar esta aplicación en tu computadora, sigue estos pasos:
 
 -Clona el repositorio:
-git clone https://github.com/tu-usuario/nombre-del-repo.git
-
+git clone https://github.com/ivangraneros/sistema-ferreteria.git
 -Instala las dependencias (si aplica):
 pip install -r requirements.txt
 
